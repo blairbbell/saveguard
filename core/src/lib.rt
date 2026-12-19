@@ -1,0 +1,86 @@
+//! Formally verified core logic for saveguard.
+//!
+//! Written in plain Rattle with #[total] (guaranteed never to panic and always
+//! terminate) and AnTT requires/ensures contracts checked at compile time.
+
+#![total]
+
+/// Returns true iff cur_size has not dropped by more than max_drop_pct%
+/// relative to prev_size.
+///
+/// Uses widened u128 arithmetic so multiplication can never overflow u64,
+/// and max_drop_pct <= 100 ensures 100 - max_drop_pct can never underflow.
+/// On a first run (prev_size == 0), always returns true.
+pub fn size_drop_ok(prev_size: u64, cur_size: u64, max_drop_pct: u64) -> bool
+    requires { max_drop_pct ≤ 100 }
+    ensures { result ≡ specs.size_drop_ok prev_size cur_size max_drop_pct }
+{
+    let min_pct = 100u64 - max_drop_pct;
+    let lhs = (prev_size as u128) * (min_pct as u128);
+    let rhs = (cur_size as u128) * 100u128;
+    lhs <= rhs
+}
+
+/// Returns true iff the newest pre-boot savepoint is within max_age_secs
+/// of now_secs.
+///
+/// Safely handles clock skew (newest_mtime_secs >= now_secs) without unsigned
+/// subtraction underflow.
+pub fn savepoint_age_ok(now_secs: u64, newest_mtime_secs: u64, max_age_secs: u64) -> bool
+    ensures { result ≡ specs.age_within now_secs newest_mtime_secs max_age_secs }
+{
+    if now_secs <= newest_mtime_secs {
+        true
+    } else {
+        (now_secs - newest_mtime_secs) <= max_age_secs
+    }
+}
+
+/// Evaluates all four save health checks into a bitmask status code:
+/// - 0: HEALTHY (all checks passed)
+/// - bit 0 (1): primary save missing or below minimum size floor
+/// - bit 1 (2): backup save missing
+/// - bit 2 (4): suspicious size drop vs last recorded good baseline
+/// - bit 3 (8): pre-boot savepoint missing or stale
+///
+/// Proves that result == 0 if and only if every required check passed.
+pub fn evaluate_health(
+    primary_ok: bool,
+    backup_ok: bool,
+    size_ok: bool,
+    savepoint_ok: bool,
+) -> u8
+    ensures { result ≡ specs.health_code primary_ok backup_ok size_ok savepoint_ok }
+    ensures { (result ≡ 0) ↔ (primary_ok ≡ true × backup_ok ≡ true × size_ok ≡ true × savepoint_ok ≡ true) }
+{
+    let p: u8 = if primary_ok { 0 } else { 1 };
+    let b: u8 = if backup_ok { 0 } else { 2 };
+    let s: u8 = if size_ok { 0 } else { 4 };
+    let sp: u8 = if savepoint_ok { 0 } else { 8 };
+    p + b + s + sp
+}
+
+/// Boolean health verdict: returns true iff all four checks passed.
+pub fn is_healthy(
+    primary_ok: bool,
+    backup_ok: bool,
+    size_ok: bool,
+    savepoint_ok: bool,
+) -> bool
+    ensures { result ≡ specs.all_healthy primary_ok backup_ok size_ok savepoint_ok }
+    ensures { (result ≡ true) ↔ (specs.health_code primary_ok backup_ok size_ok savepoint_ok ≡ 0) }
+{
+    evaluate_health(primary_ok, backup_ok, size_ok, savepoint_ok) == 0
+}
+
+/// Verified RFC 1950 Adler-32 checksum over any byte slice.
+pub fn adler32(bytes: &[u8]) -> u32
+    ensures { result ≡ specs.adler32 bytes.now }
+{
+    let (mut s1, mut s2): (u32, u32) = (1, 0);
+    for &byte in bytes {
+        s1 = (s1 + byte as u32) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    s2 * 65536 + s1
+}

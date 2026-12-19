@@ -1,0 +1,45 @@
+-- Mathematical specifications for saveguard_core.
+-- Contracts in src/lib.rt refer to these definitions via specs.<name>.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from native.Bool use leb
+from std.Bool use Bool, cond, true, false, ◌&&◌
+from std.List use List, foldl
+
+-- Size-regression check: cur_size >= prev_size * (100 - max_drop_pct) / 100,
+-- written without division as prev_size * (100 - max_drop_pct) <= cur_size * 100.
+abbrev pub size_drop_ok : ℕ → ℕ → ℕ → Bool
+size_drop_ok prev cur max_drop_pct = leb (prev * (100 - max_drop_pct)) (cur * 100)
+
+-- Savepoint freshness check: handles clock skew (now <= mtime => true),
+-- otherwise requires (now - mtime) <= max_age.
+abbrev pub age_within : ℕ → ℕ → ℕ → Bool
+age_within now mtime max_age = cond (leb now mtime) true (leb (now - mtime) max_age)
+
+-- Health status bitmask:
+--   bit 0 (1): primary save failed (missing or below size floor)
+--   bit 1 (2): backup save missing
+--   bit 2 (4): suspicious size drop vs last recorded good baseline
+--   bit 3 (8): pre-boot savepoint missing or stale
+-- Returns 0 if and only if all four checks passed.
+abbrev pub health_code : Bool → Bool → Bool → Bool → ℕ
+health_code primary backup size_ok savepoint =
+    (cond primary 0 1)
+    + (cond backup 0 2)
+    + (cond size_ok 0 4)
+    + (cond savepoint 0 8)
+
+abbrev pub all_healthy : Bool → Bool → Bool → Bool → Bool
+all_healthy primary backup size_ok savepoint =
+    primary && backup && size_ok && savepoint
+
+-- RFC 1950 Adler-32 specification.
+abbrev pub adler32_step : ℕ × ℕ → ℕ → ℕ × ℕ
+adler32_step sums byte =
+    let s1 = (sums.0 + byte) % 65521 in
+    (s1, (sums.1 + s1) % 65521)
+
+unfoldable pub adler32 : List ℕ → ℕ
+adler32 bytes =
+    let sums = foldl adler32_step (1, 0) bytes in
+    sums.1 * 2 ^ 16 + sums.0

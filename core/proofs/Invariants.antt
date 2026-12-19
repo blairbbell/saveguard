@@ -1,0 +1,16 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌<◌
+use Rattle.saveguard_core.crate.given {𝓁} as given
+from Rattle.saveguard_core.specs use adler32_step
+from std.List use foldl
+from std.Path use ◌≡◌
+
+abbrev pub adler32 : given.adler32-given
+adler32 = record {
+  loop-byte = λ now.
+      (now.s1 < 65521)
+      × (now.s2 < 65521)
+      × (foldl adler32_step (now.s1, now.s2) now.byte-iterator ≡ foldl adler32_step (1, 0) now.bytes.now);
+}

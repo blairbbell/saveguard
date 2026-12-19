@@ -1,0 +1,7 @@
+"""saveguard: formally verified game-server save health checker in Rattle."""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)

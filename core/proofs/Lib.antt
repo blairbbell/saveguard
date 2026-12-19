@@ -1,0 +1,15 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌
+use Rattle.saveguard_core.crate.needs as needs
+from Rattle.saveguard_core.specs use adler32
+from std.Path use ap
+
+pub adler32-returns {𝓁} : needs.adler32-returns-goal {𝓁}
+unfolding adler32
+adler32-returns known =
+    let empty = (rw known.in-None.is at known.next.ensures.value.lower).0 in
+    ap (λ (sums : ℕ × ℕ). sums.1 * 65536 + sums.0) (rw empty at known.loop-byte.invariant.2)

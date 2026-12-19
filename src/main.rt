@@ -1,0 +1,448 @@
+#![dialect(Rust)]
+
+//! saveguard: read-only game-server save health checker.
+//!
+//! Calls formally verified core functions from saveguard_core (plain Rattle + AnTT proofs):
+//!   - saveguard_core::adler32
+//!   - saveguard_core::size_drop_ok
+//!   - saveguard_core::savepoint_age_ok
+//!   - saveguard_core::evaluate_health
+//!   - saveguard_core::is_healthy
+//!
+//! Strictly read-only on game save files and backup directories.
+//! Writes only its own small TSV state file (default: ./saveguard-state.tsv).
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const DEFAULT_SAVE_DIR: &str = "./saves";
+const DEFAULT_BACKUPS_DIR: &str = "./backups";
+const DEFAULT_PRIMARY: &str = "world.sav";
+const DEFAULT_BACKUP: &str = "world.sav.bak";
+const DEFAULT_STATE_FILE: &str = "./saveguard-state.tsv";
+const DEFAULT_SAVEPOINT_PREFIX: &str = "savepoint-";
+const DEFAULT_SAVEPOINT_SUFFIX: &str = ".tar.gz";
+const DEFAULT_MIN_BYTES: u64 = 1024;
+const DEFAULT_MAX_DROP_PCT: u64 = 20;
+const DEFAULT_MAX_SAVEPOINT_AGE_HOURS: u64 = 168;
+
+struct Config {
+    save_dir: String,
+    backups_dir: String,
+    primary_name: String,
+    backup_name: String,
+    state_file: String,
+    savepoint_prefix: String,
+    savepoint_suffix: String,
+    min_bytes: u64,
+    max_drop_pct: u64,
+    max_savepoint_age_hours: u64,
+}
+
+struct StateEntry {
+    target_path: String,
+    size_bytes: u64,
+    adler32_hex: String,
+    mtime_epoch: u64,
+    checked_epoch: u64,
+}
+
+fn print_usage() {
+    println!("saveguard - formally verified game-server save health checker (Rattle)");
+    println!();
+    println!("USAGE:");
+    println!("  saveguard [OPTIONS]");
+    println!();
+    println!("OPTIONS:");
+    println!("  --save-dir PATH                 SaveGames directory (default: ./saves)");
+    println!("  --backups-dir PATH              Backups/savepoints directory (default: ./backups)");
+    println!("  --primary NAME                  Primary save filename (default: world.sav)");
+    println!("  --backup NAME                   Backup save filename (default: world.sav.bak)");
+    println!("  --state-file PATH               TSV state file (default: ./saveguard-state.tsv)");
+    println!("  --min-bytes N                   Minimum valid save size in bytes (default: 1024)");
+    println!("  --max-drop-pct N                Max allowed size drop % vs baseline, 0-100 (default: 20)");
+    println!("  --max-savepoint-age-hours N     Max age of newest preboot savepoint in hours; 0=no age limit (default: 168)");
+    println!("  --savepoint-prefix STR          Savepoint filename prefix (default: savepoint-)");
+    println!("  --savepoint-suffix STR          Savepoint filename suffix (default: .tar.gz)");
+    println!("  -h, --help                      Show this help");
+}
+
+fn parse_args() -> Result<Config, String> {
+    let mut cfg = Config {
+        save_dir: DEFAULT_SAVE_DIR.to_string(),
+        backups_dir: DEFAULT_BACKUPS_DIR.to_string(),
+        primary_name: DEFAULT_PRIMARY.to_string(),
+        backup_name: DEFAULT_BACKUP.to_string(),
+        state_file: DEFAULT_STATE_FILE.to_string(),
+        savepoint_prefix: DEFAULT_SAVEPOINT_PREFIX.to_string(),
+        savepoint_suffix: DEFAULT_SAVEPOINT_SUFFIX.to_string(),
+        min_bytes: DEFAULT_MIN_BYTES,
+        max_drop_pct: DEFAULT_MAX_DROP_PCT,
+        max_savepoint_age_hours: DEFAULT_MAX_SAVEPOINT_AGE_HOURS,
+    };
+
+    let args: Vec<String> = env::args().collect();
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                process::exit(0);
+            }
+            "--save-dir" => {
+                i += 1;
+                cfg.save_dir = args.get(i).ok_or("--save-dir requires a value")?.clone();
+            }
+            "--backups-dir" => {
+                i += 1;
+                cfg.backups_dir = args.get(i).ok_or("--backups-dir requires a value")?.clone();
+            }
+            "--primary" => {
+                i += 1;
+                cfg.primary_name = args.get(i).ok_or("--primary requires a value")?.clone();
+            }
+            "--backup" => {
+                i += 1;
+                cfg.backup_name = args.get(i).ok_or("--backup requires a value")?.clone();
+            }
+            "--state-file" => {
+                i += 1;
+                cfg.state_file = args.get(i).ok_or("--state-file requires a value")?.clone();
+            }
+            "--savepoint-prefix" => {
+                i += 1;
+                cfg.savepoint_prefix = args.get(i).ok_or("--savepoint-prefix requires a value")?.clone();
+            }
+            "--savepoint-suffix" => {
+                i += 1;
+                cfg.savepoint_suffix = args.get(i).ok_or("--savepoint-suffix requires a value")?.clone();
+            }
+            "--min-bytes" => {
+                i += 1;
+                let v = args.get(i).ok_or("--min-bytes requires a value")?;
+                cfg.min_bytes = v.parse::<u64>().map_err(|_| format!("invalid --min-bytes: {v}"))?;
+            }
+            "--max-drop-pct" => {
+                i += 1;
+                let v = args.get(i).ok_or("--max-drop-pct requires a value")?;
+                let pct = v.parse::<u64>().map_err(|_| format!("invalid --max-drop-pct: {v}"))?;
+                if pct > 100 {
+                    return Err(format!("--max-drop-pct must be 0..=100, got {pct}"));
+                }
+                cfg.max_drop_pct = pct;
+            }
+            "--max-savepoint-age-hours" => {
+                i += 1;
+                let v = args.get(i).ok_or("--max-savepoint-age-hours requires a value")?;
+                cfg.max_savepoint_age_hours = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --max-savepoint-age-hours: {v}"))?;
+            }
+            other => {
+                return Err(format!("unknown argument: {other} (try --help)"));
+            }
+        }
+        i += 1;
+    }
+    Ok(cfg)
+}
+
+fn system_time_to_epoch_secs(t: SystemTime) -> u64 {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs(),
+        Err(_) => 0,
+    }
+}
+
+fn load_state(path: &str) -> Vec<StateEntry> {
+    let mut entries = Vec::new();
+    let content = match fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(_) => return entries,
+    };
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('	').collect();
+        if cols.len() < 5 {
+            continue;
+        }
+        let size_bytes = match cols[1].parse::<u64>() {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let mtime_epoch = match cols[3].parse::<u64>() {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let checked_epoch = match cols[4].parse::<u64>() {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        entries.push(StateEntry {
+            target_path: cols[0].to_string(),
+            size_bytes,
+            adler32_hex: cols[2].to_string(),
+            mtime_epoch,
+            checked_epoch,
+        });
+    }
+    entries
+}
+
+fn save_state(path: &str, entries: &[StateEntry]) -> Result<(), String> {
+    let p = Path::new(path);
+    if let Some(parent) = p.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
+        }
+    }
+    let mut out = String::from("# target_path	size_bytes	adler32_hex	mtime_epoch	checked_epoch
+");
+    for e in entries {
+        out.push_str(&format!(
+            "{}	{}	{}	{}	{}
+",
+            e.target_path, e.size_bytes, e.adler32_hex, e.mtime_epoch, e.checked_epoch
+        ));
+    }
+    fs::write(path, out.as_bytes()).map_err(|e| format!("write state failed: {e}"))
+}
+
+fn find_newest_savepoint(
+    dir: &str,
+    prefix: &str,
+    suffix: &str,
+) -> Result<Option<(String, u64, u64)>, String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("cannot read backups dir {dir}: {e}"))?;
+    let mut newest: Option<(String, u64, u64)> = None;
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let name = match entry.file_name().into_string() {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        if !name.starts_with(prefix) || !name.ends_with(suffix) {
+            continue;
+        }
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime = match meta.modified() {
+            Ok(t) => system_time_to_epoch_secs(t),
+            Err(_) => 0,
+        };
+        let size = meta.len();
+        let replace = match &newest {
+            None => true,
+            Some((_, prev_mtime, _)) => mtime >= *prev_mtime,
+        };
+        if replace {
+            newest = Some((name, mtime, size));
+        }
+    }
+    Ok(newest)
+}
+
+fn format_age_hours(now_secs: u64, mtime_secs: u64) -> String {
+    if mtime_secs >= now_secs {
+        "0.0h".to_string()
+    } else {
+        let secs = now_secs - mtime_secs;
+        let tenths = (secs * 10) / 3600;
+        format!("{}.{}h", tenths / 10, tenths % 10)
+    }
+}
+
+fn main() {
+    let cfg = match parse_args() {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            process::exit(2);
+        }
+    };
+
+    let now_secs = system_time_to_epoch_secs(SystemTime::now());
+    let primary_path = PathBuf::from(&cfg.save_dir).join(&cfg.primary_name);
+    let backup_path = PathBuf::from(&cfg.save_dir).join(&cfg.backup_name);
+    let primary_key = primary_path.to_string_lossy().into_owned();
+
+    println!("=== saveguard (Rattle verified) ===");
+    println!("Target save dir : {}", cfg.save_dir);
+    println!("Backups dir     : {}", cfg.backups_dir);
+    println!("State file      : {}", cfg.state_file);
+
+    // 1. Primary save check + verified Adler-32 fingerprint (read-only)
+    let mut primary_ok = false;
+    let mut primary_size: u64 = 0;
+    let mut primary_mtime: u64 = 0;
+    let mut primary_adler_hex = String::from("00000000");
+
+    match fs::metadata(&primary_path) {
+        Ok(meta) if meta.is_file() => {
+            primary_size = meta.len();
+            primary_mtime = meta.modified().map(system_time_to_epoch_secs).unwrap_or(0);
+            if primary_size >= cfg.min_bytes {
+                match fs::read(&primary_path) {
+                    Ok(bytes) => {
+                        let sum = saveguard_core::adler32(&bytes);
+                        primary_adler_hex = format!("{sum:08x}");
+                        primary_ok = true;
+                        println!(
+                            "[OK]   Primary  : {} ({} bytes, adler32=0x{}, age={})",
+                            cfg.primary_name,
+                            primary_size,
+                            primary_adler_hex,
+                            format_age_hours(now_secs, primary_mtime)
+                        );
+                    }
+                    Err(e) => {
+                        println!("[FAIL] Primary  : {} unreadable ({e})", cfg.primary_name);
+                    }
+                }
+            } else {
+                println!(
+                    "[FAIL] Primary  : {} too small ({} bytes < min {} bytes)",
+                    cfg.primary_name, primary_size, cfg.min_bytes
+                );
+            }
+        }
+        Ok(_) => println!("[FAIL] Primary  : {} is not a regular file", cfg.primary_name),
+        Err(e) => println!("[FAIL] Primary  : {} missing ({e})", cfg.primary_name),
+    }
+
+    // 2. Backup save check (read-only)
+    let mut backup_ok = false;
+    match fs::metadata(&backup_path) {
+        Ok(meta) if meta.is_file() => {
+            let bsize = meta.len();
+            let bmtime = meta.modified().map(system_time_to_epoch_secs).unwrap_or(0);
+            if bsize >= cfg.min_bytes {
+                backup_ok = true;
+                println!(
+                    "[OK]   Backup   : {} ({} bytes, age={})",
+                    cfg.backup_name,
+                    bsize,
+                    format_age_hours(now_secs, bmtime)
+                );
+            } else {
+                println!(
+                    "[FAIL] Backup   : {} too small ({} bytes < min {} bytes)",
+                    cfg.backup_name, bsize, cfg.min_bytes
+                );
+            }
+        }
+        Ok(_) => println!("[FAIL] Backup   : {} is not a regular file", cfg.backup_name),
+        Err(e) => println!("[FAIL] Backup   : {} missing ({e})", cfg.backup_name),
+    }
+
+    // 3. Pre-boot savepoint presence & freshness check (verified savepoint_age_ok)
+    let mut savepoint_ok = false;
+    match find_newest_savepoint(&cfg.backups_dir, &cfg.savepoint_prefix, &cfg.savepoint_suffix) {
+        Ok(Some((sp_name, sp_mtime, sp_size))) => {
+            let age_str = format_age_hours(now_secs, sp_mtime);
+            if cfg.max_savepoint_age_hours == 0 {
+                savepoint_ok = true;
+                println!(
+                    "[OK]   Savepoint: {} ({} bytes, age={}, age-limit=off)",
+                    sp_name, sp_size, age_str
+                );
+            } else {
+                let max_age_secs = cfg.max_savepoint_age_hours.saturating_mul(3600);
+                if saveguard_core::savepoint_age_ok(now_secs, sp_mtime, max_age_secs) {
+                    savepoint_ok = true;
+                    println!(
+                        "[OK]   Savepoint: {} ({} bytes, age={} <= {}h)",
+                        sp_name, sp_size, age_str, cfg.max_savepoint_age_hours
+                    );
+                } else {
+                    println!(
+                        "[FAIL] Savepoint: {} is stale (age={} > {}h)",
+                        sp_name, age_str, cfg.max_savepoint_age_hours
+                    );
+                }
+            }
+        }
+        Ok(None) => {
+            println!(
+                "[FAIL] Savepoint: no {}*{} archive found in {}",
+                cfg.savepoint_prefix, cfg.savepoint_suffix, cfg.backups_dir
+            );
+        }
+        Err(e) => println!("[FAIL] Savepoint: {e}"),
+    }
+
+    // 4. Baseline size-drop & Adler-32 comparison (verified size_drop_ok)
+    let mut entries = load_state(&cfg.state_file);
+    let existing_idx = entries.iter().position(|e| e.target_path == primary_key);
+    let size_ok = if !primary_ok {
+        false
+    } else if let Some(idx) = existing_idx {
+        let prev = &entries[idx];
+        if cfg.max_drop_pct > 100 { eprintln!("error: --max-drop-pct must be <= 100"); process::exit(2); }
+        let ok = saveguard_core::size_drop_ok(prev.size_bytes, primary_size, cfg.max_drop_pct);
+        let fp_status = if prev.adler32_hex == primary_adler_hex {
+            format!("unchanged (0x{})", primary_adler_hex)
+        } else {
+            format!("changed (0x{} -> 0x{})", prev.adler32_hex, primary_adler_hex)
+        };
+        if ok {
+            println!(
+                "[OK]   Baseline : size {} -> {} bytes (drop limit {}%), adler32 {}",
+                prev.size_bytes, primary_size, cfg.max_drop_pct, fp_status
+            );
+        } else {
+            println!(
+                "[FAIL] Baseline : suspicious size drop {} -> {} bytes (> {}% drop), adler32 {}",
+                prev.size_bytes, primary_size, cfg.max_drop_pct, fp_status
+            );
+        }
+        ok
+    } else {
+        println!(
+            "[OK]   Baseline : first run (recording {} bytes, adler32=0x{})",
+            primary_size, primary_adler_hex
+        );
+        true
+    };
+
+    // 5. Formally verified health verdict
+    let code = saveguard_core::evaluate_health(primary_ok, backup_ok, size_ok, savepoint_ok);
+    let healthy = saveguard_core::is_healthy(primary_ok, backup_ok, size_ok, savepoint_ok);
+
+    if healthy {
+        let new_entry = StateEntry {
+            target_path: primary_key,
+            size_bytes: primary_size,
+            adler32_hex: primary_adler_hex,
+            mtime_epoch: primary_mtime,
+            checked_epoch: now_secs,
+        };
+        if let Some(idx) = existing_idx {
+            entries[idx] = new_entry;
+        } else {
+            entries.push(new_entry);
+        }
+        if let Err(e) = save_state(&cfg.state_file, &entries) {
+            eprintln!("[WARN] Could not write state file {}: {e}", cfg.state_file);
+        }
+        println!("Verdict: HEALTHY (code={code})");
+        process::exit(0);
+    } else {
+        println!("Verdict: UNHEALTHY (code={code}) - state baseline preserved");
+        process::exit(1);
+    }
+}
